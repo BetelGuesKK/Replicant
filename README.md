@@ -17,7 +17,7 @@ Seus dados ficam em `%APPDATA%\Replicant` (login, índice, registro). **Não com
 build.bat
 ```
 Cria `dist\Replicant-portatil-win64.zip`. Para publicar por tag, o workflow `.github/workflows/release.yml` faz o build e anexa o zip à Release.
-Para rodar sem gerar o .exe: `rodar.bat`.
+Para rodar sem gerar o .exe: `run.bat`.
 
 ## Avisos
 - Apagar um arquivo na unidade apaga a mensagem no Telegram **de vez** (não há lixeira).
