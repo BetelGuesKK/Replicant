@@ -5,6 +5,7 @@ por dois arquivos na pasta de dados: `estado.json` (o processo escreve) e `parar
 Apagar um arquivo na unidade apaga a mensagem no Telegram de vez (não há lixeira).
 """
 import asyncio, errno, json, os, queue, shutil, stat, sys, threading, time, uuid
+import concurrent.futures as cf
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,9 +37,16 @@ SESSION = str(DATA / "sessao")
 BLOCK = 1024 * 1024            # cada pedido de download (máximo aceito pelo Telegram)
 PART = 1900 * 1024 * 1024      # tamanho máximo de cada mensagem (conta grátis ~2 GB)
 FREE = 1 << 50                 # espaço "livre" exibido: 1 PB
+RESERVE = 1 << 30              # folga mínima no disco do spool (o login do Telegram também precisa gravar lá)
+UPLOADERS = 3                  # arquivos enviados ao mesmo tempo (mude com "envios_paralelos" no config.json)
+STALL = 300                    # segundos sem NENHUM byte andando = conexão travada: cancela e tenta de novo
+WAIT_MAX = 1800                # a escrita só falha por falta de espaço se nada subir por 30 min seguidos
+BLOCK_TRIES = 5                # tentativas para baixar cada bloco de 1 MiB
 
 
-def log(*a): print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+def log(*a):
+    try: print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+    except Exception: pass                                     # disco cheio: o registro não pode derrubar o programa
 def load_cfg():
     try: return json.loads(CONFIG.read_text("utf-8"))
     except Exception: return {}
@@ -78,9 +86,24 @@ class TG:
     def __init__(self, cfg):
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.rl = threading.Lock()
+        self.alive = time.time()       # última vez que algum byte andou (serve para saber se o envio está travado)
         self.client, self.msgs, self.ml = self.run(self._open(cfg)), OrderedDict(), threading.Lock()
 
-    def run(self, coro): return asyncio.run_coroutine_threadsafe(coro, self.loop).result()
+    def run(self, coro, timeout=None):
+        """Roda uma tarefa no loop do Telegram e espera. Com `timeout`, cancela e dá erro se o Telegram não responder."""
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        done, _ = cf.wait([fut], timeout=timeout)
+        if not done:
+            fut.cancel(); raise TimeoutError("o Telegram não respondeu a tempo")
+        return fut.result()
+
+    def reconnect(self):
+        with self.rl:
+            try:
+                if not self.client.is_connected():
+                    log("reconectando ao Telegram…"); self.run(self.client.connect(), timeout=60)
+            except Exception as e: log("reconexão falhou:", repr(e))
 
     async def _open(self, cfg):
         from telethon import TelegramClient
@@ -99,38 +122,79 @@ class TG:
         with self.ml:
             m = None if fresh else self.msgs.get((chat, mid))
         if m is None:
-            m = self.run(self.client.get_messages(self.peer(chat), ids=mid))
+            m = self.run(self.client.get_messages(self.peer(chat), ids=mid), timeout=60)
             if m is None or not m.media: raise FileNotFoundError(f"mensagem {mid} não existe mais no canal {chat}")
             with self.ml:
                 self.msgs[(chat, mid)] = m
                 while len(self.msgs) > 512: self.msgs.popitem(last=False)
         return m
 
-    def block(self, chat, mid, idx):
+    def block(self, chat, mid, idx, size):
+        """Baixa o bloco `idx` (1 MiB) de uma parte de `size` bytes. Tenta de novo se falhar ou vier incompleto."""
+        want = min(BLOCK, size - idx * BLOCK)
         async def go(m):
             async for c in self.client.iter_download(m.media, offset=idx * BLOCK, limit=1,
                                                      chunk_size=BLOCK, request_size=BLOCK):
                 return bytes(c)
             return b""
-        try: return self.run(go(self.msg(chat, mid)))
-        except Exception: return self.run(go(self.msg(chat, mid, fresh=True)))   # file_reference pode expirar
+        err = None
+        for t in range(BLOCK_TRIES):
+            try:
+                data = self.run(go(self.msg(chat, mid, fresh=t > 0)), timeout=120)   # fresh: file_reference pode expirar
+                if len(data) == want: return data
+                err = IOError(f"bloco {idx} veio com {len(data)} bytes em vez de {want}")
+            except FileNotFoundError: raise
+            except Exception as e: err = e
+            log(f"erro baixando bloco {idx} da mensagem {mid} (tentativa {t + 1}/{BLOCK_TRIES}):", repr(err))
+            if t: self.reconnect()
+            time.sleep(min(2 ** t, 15))
+        raise err
 
-    def upload(self, path, spool, size, chat):
+    def check(self, chat, mid, size):
+        """Confere no Telegram que a mensagem ainda existe e que o arquivo dela tem exatamente `size` bytes."""
+        try:
+            m = self.run(self.client.get_messages(self.peer(chat), ids=mid), timeout=60)
+            return bool(m and m.media and m.file and m.file.size == size)
+        except Exception: return False
+
+    def _send(self, chat, sl, caption):
+        """Envia uma parte. Se nenhum byte andar por STALL segundos, cancela (conexão travada) e dá erro."""
+        st = {"t": time.time()}
+        def cb(sent, total): st["t"] = self.alive = time.time()
+        fut = asyncio.run_coroutine_threadsafe(
+            self.client.send_file(self.peer(chat), sl, force_document=True, caption=caption, progress_callback=cb), self.loop)
+        while True:
+            done, _ = cf.wait([fut], timeout=5)
+            if done: return fut.result()
+            if time.time() - st["t"] > STALL:
+                fut.cancel(); raise TimeoutError(f"envio travado: nenhum byte andou em {STALL // 60} minutos")
+
+    def upload(self, path, spool, size, chat, prev=(), on_part=None):
+        """Envia o arquivo em partes e CONFERE cada uma no Telegram (tamanho exato). `prev`: partes que já subiram
+        inteiras numa tentativa anterior (não são reenviadas). `on_part(partes_até_agora)` guarda o progresso."""
         n, base, parts = max(1, -(-size // PART)), os.path.basename(path), []
         for i in range(n):
             length = min(PART, size - i * PART)
+            old = prev[i] if i < len(prev) else None
+            if old and old["size"] == length and str(old["chat"]) == str(chat) and self.check(chat, old["msgId"], length):
+                parts.append(old); continue                          # esta parte já está lá, inteira
             sl = Slice(spool, i * PART, length, base if n == 1 else f"{base}.{i + 1:03d}")
-            try:
-                m = self.run(self.client.send_file(self.peer(chat), sl, force_document=True,
-                                                   caption=f"tgd|{i + 1}/{n}|{path}"[:1000]))
+            try: m = self._send(chat, sl, f"tgd|{i + 1}/{n}|{path}"[:1000])
             finally: sl.close()
+            got = getattr(getattr(m, "file", None), "size", None)
+            if got != length:                                        # chegou incompleta: apaga e deixa tentar de novo
+                try: self.run(self.client.delete_messages(self.peer(chat), [m.id]), timeout=60)
+                except Exception: pass
+                raise IOError(f"a parte {i + 1}/{n} chegou com {got} bytes em vez de {length}")
             parts.append({"chat": str(chat), "msgId": m.id, "size": length})
+            self.alive = time.time()
+            if on_part: on_part(list(parts))
         return parts
 
     def delete(self, parts):
         by = {}
         for p in parts: by.setdefault(p["chat"], []).append(p["msgId"])
-        for chat, ids in by.items(): self.run(self.client.delete_messages(self.peer(chat), ids))
+        for chat, ids in by.items(): self.run(self.client.delete_messages(self.peer(chat), ids), timeout=120)
 
 
 class Handle:
@@ -141,34 +205,95 @@ class Drive(Operations):
     """Índice {caminho: nó} em JSON. Leitura: blocos de 1 MiB baixados sob demanda (com leitura antecipada).
     Escrita: vai para uma cópia local (spool) e sobe para o Telegram em segundo plano ao fechar o arquivo.
     Um arquivo com `spool` no índice ainda não terminou de subir; se o programa fechar antes, ele continua
-    na fila e sobe na próxima vez que a unidade for montada."""
+    na fila e sobe na próxima vez que a unidade for montada.
+
+    Robustez: cada parte enviada é conferida no Telegram (tamanho exato); se um envio falha, tenta de novo sem
+    reenviar o que já subiu; a cópia local só é apagada depois que o índice novo está gravado no disco."""
 
     def __init__(self, tg, cfg):
         self.tg, self.cfg, self.chat = tg, cfg, cfg["channel"]
-        self.lock, self.io, self.sl = threading.RLock(), threading.RLock(), threading.Lock()
+        self.lock, self.io, self.sl, self.wl = threading.RLock(), threading.RLock(), threading.Lock(), threading.Lock()
         self.cache, self.pool, self.uq = OrderedDict(), ThreadPoolExecutor(6), queue.Queue()
         self.dq, self.erasing, self.err = ThreadPoolExecutor(1), 0, None      # fila de apagamentos no Telegram
         self.sp, self.fhs, self.nfh = {}, {}, 0
+        self.inflight, self.later, self.sv, self.last_bak, self.waiting = set(), [], False, 0.0, 0
         SPOOL.mkdir(parents=True, exist_ok=True)
-        try: self.idx = json.loads(INDEX.read_text("utf-8"))
-        except Exception: self.idx = {}
+        self.idx, self.idx_ok = self.load_index()
         self.idx.setdefault("/", {"type": "dir", "mtime": time.time()})
         for n in self.idx.values():
             n.pop("w", None); n.pop("fails", None)
             if n.get("spool"):
                 if os.path.exists(n["spool"]): self.uq.put(n)           # upload que ficou pela metade
                 else: n.pop("spool")                                    # cópia local sumiu: nada a enviar
-        threading.Thread(target=self.uploader, daemon=True).start()
+        for p in [p for p, n in self.idx.items()                        # arquivo sem conteúdo em lugar nenhum: tira da lista,
+                  if n.get("type") == "file" and n.get("size") and not n.get("parts") and not n.get("spool")]:
+            log("arquivo perdido (a cópia local sumiu antes de subir):", p)     # senão ele "existiria" vazio
+            self.forget((self.idx.pop(p).get("done") or {}).get("parts"))
+        if self.idx_ok: self.clean_spool()
+        for _ in range(max(1, min(6, int(cfg.get("envios_paralelos", UPLOADERS))))):
+            threading.Thread(target=self.uploader, daemon=True).start()
+        threading.Thread(target=self.saver, daemon=True).start()
 
     def busy(self):
         """Quantos arquivos ainda estão subindo (ou abertos para escrita) + apagamentos pendentes."""
         return sum(1 for n in list(self.idx.values()) if n.get("spool")) + self.erasing
 
-    # ---------- utilidades ----------
-    def save(self):
-        with self.lock:
-            tmp = INDEX.with_suffix(".tmp"); tmp.write_text(json.dumps(self.idx), "utf-8"); os.replace(tmp, INDEX)
+    # ---------- índice (gravado no máximo 1x por segundo, com cópia de segurança) ----------
+    def load_index(self):
+        for f in (INDEX, INDEX.with_suffix(".bak")):
+            try:
+                idx = json.loads(f.read_text("utf-8"))
+                if f != INDEX: log("índice principal ilegível; usando a cópia de segurança")
+                return idx, True
+            except FileNotFoundError: continue
+            except Exception as e: log("índice ilegível:", f.name, repr(e))
+        return {}, not INDEX.exists()
 
+    def clean_spool(self):
+        """Apaga do spool o que nenhum arquivo do índice usa (sobras de apagamentos que falharam)."""
+        keep = {os.path.basename(n["spool"]) for n in self.idx.values() if n.get("spool")}
+        try:
+            for f in SPOOL.iterdir():
+                if f.is_file() and f.name not in keep:
+                    try: f.unlink(); log("sobra do spool apagada:", f.name)
+                    except OSError: pass
+        except OSError: pass
+
+    def save(self): self.sv = True                                      # o saver grava logo em seguida
+
+    def saver(self):
+        while True:
+            time.sleep(1)
+            if self.sv or self.later:
+                try: self.save_now()
+                except Exception as e: log("erro no saver:", repr(e))
+
+    def save_now(self):
+        """Grava o índice agora. Só DEPOIS disso apaga as cópias locais e as mensagens antigas do Telegram que
+        já não fazem falta, assim uma queda no meio nunca deixa o índice apontando para algo que sumiu."""
+        with self.wl:
+            self.sv = False
+            with self.lock: later, self.later = self.later, []
+            try:
+                with self.lock: data = json.dumps(self.idx)
+                tmp = INDEX.with_suffix(".tmp"); tmp.write_text(data, "utf-8")
+                if INDEX.exists() and time.time() - self.last_bak > 120:
+                    try: shutil.copyfile(INDEX, INDEX.with_suffix(".bak")); self.last_bak = time.time()
+                    except OSError: pass
+                os.replace(tmp, INDEX)
+            except Exception as e:
+                log("falha ao gravar o índice (tento de novo já já):", repr(e))
+                self.sv = True
+                with self.lock: self.later = later + self.later
+                return False
+            for item in later:
+                if item[0] == "rm":
+                    if not self.rm_spool(item[1]) and item[2] < 600:      # arquivo preso (antivírus?): tenta de novo
+                        with self.lock: self.later.append(("rm", item[1], item[2] + 1))
+                else: self.forget(item[1])
+            return True
+
+    # ---------- utilidades ----------
     def node(self, p):
         n = self.idx.get(p)
         if n is None: raise FuseOSError(errno.ENOENT)
@@ -189,26 +314,47 @@ class Drive(Operations):
             if sp not in self.sp: self.sp[sp] = open(sp, "r+b")
             return self.sp[sp]
 
-    def rm_spool(self, sp):
+    def reopen(self, sp):
+        """Fecha o handle guardado do spool para reabrir limpo na próxima vez (depois de um erro de disco)."""
         with self.io:
             f = self.sp.pop(sp, None)
-            if f: f.close()
-        try: os.remove(sp)
-        except OSError: pass
+            if f:
+                try: f.close()
+                except Exception: pass
+
+    def rm_spool(self, sp):
+        self.reopen(sp)
+        for _ in range(3):
+            try: os.remove(sp); return True
+            except FileNotFoundError: return True
+            except OSError: time.sleep(0.3)
+        log("não consegui apagar agora:", sp)
+        return False
 
     def drop(self, n, parts=None):
-        """Descarta um nó/partes antigas: apaga o spool e as mensagens no Telegram (sem volta)."""
-        if n.get("spool"): self.rm_spool(n["spool"]); n.pop("spool", None)
-        parts = n.get("parts") if parts is None else parts
-        if parts:
-            with self.lock: self.erasing += 1
-            self.dq.submit(self.erase, parts)
+        """Descarta um nó: marca como apagado e agenda a limpeza da cópia local e das mensagens no Telegram
+        (sem volta) para depois que o índice for gravado."""
+        n["gone"] = True
+        sp = n.pop("spool", None)
+        parts = (n.get("parts") or []) + ((n.get("done") or {}).get("parts") or []) if parts is None else parts
+        with self.lock:
+            if sp: self.later.append(("rm", sp, 0))
+            if parts: self.later.append(("erase", parts))
+        self.save()
+
+    def forget(self, parts):
+        """Apaga mensagens do Telegram em segundo plano."""
+        if not parts: return
+        with self.lock: self.erasing += 1
+        self.dq.submit(self.erase, parts)
 
     def erase(self, parts):
         try:
-            for _ in range(4):
+            for _ in range(6):
                 try: return self.tg.delete(parts)
-                except Exception as e: log("falha ao apagar no Telegram:", repr(e)); time.sleep(5)
+                except Exception as e:
+                    log("falha ao apagar no Telegram:", repr(e))
+                    self.tg.reconnect(); time.sleep(5)
         finally:
             with self.lock: self.erasing -= 1
 
@@ -218,7 +364,7 @@ class Drive(Operations):
         with self.lock:
             f = self.cache.get(k)
             if f is None:
-                f = self.cache[k] = self.pool.submit(self.tg.block, p["chat"], p["msgId"], i)
+                f = self.cache[k] = self.pool.submit(self.tg.block, p["chat"], p["msgId"], i, p["size"])
                 while len(self.cache) > 96: self.cache.popitem(last=False)
             else: self.cache.move_to_end(k)
             return f
@@ -249,16 +395,39 @@ class Drive(Operations):
         return self.read_remote(n, offset, size)
 
     # ---------- escrita ----------
+    def room(self, need):
+        """Freio: o spool fica no disco do PC. Se estiver quase cheio, espera os envios liberarem espaço (pode
+        demorar horas, sem problema, desde que os envios estejam andando). Só devolve 'sem espaço' se não há nada
+        para liberar, ou se nenhum byte andou em WAIT_MAX segundos."""
+        if shutil.disk_usage(SPOOL).free >= RESERVE + need: return
+        t0 = time.time()
+        with self.lock: self.waiting += 1
+        try:
+            while shutil.disk_usage(SPOOL).free < RESERVE + need:
+                draining = any(n.get("spool") and n.get("w", 0) == 0 for n in list(self.idx.values()))
+                moved = max(t0, getattr(self.tg, "alive", 0))
+                if not draining or time.time() - moved > WAIT_MAX:
+                    log("sem espaço no disco do spool; recusando a escrita")
+                    raise FuseOSError(errno.ENOSPC)
+                time.sleep(1)
+        finally:
+            with self.lock: self.waiting -= 1
+
     def stage(self, n, hydrate=True):
         """Garante uma cópia local do arquivo (baixa o conteúdo atual, a menos que vá ser truncado)."""
         with self.sl:
             if n.get("spool"): return
             sp, off = str(SPOOL / uuid.uuid4().hex), 0
-            with open(sp, "wb") as f:
-                while hydrate and off < n["size"]:
-                    b = self.read_remote(n, off, 8 * BLOCK)
-                    if not b: break
-                    f.write(b); off += len(b)
+            try:
+                with open(sp, "wb") as f:
+                    while hydrate and off < n["size"]:
+                        b = self.read_remote(n, off, 8 * BLOCK)
+                        if not b: break
+                        f.write(b); off += len(b)
+            except BaseException:
+                try: os.remove(sp)
+                except OSError: pass
+                raise
             n["spool"] = sp
 
     def create(self, path, mode, fi=None):
@@ -266,7 +435,13 @@ class Drive(Operations):
             old = self.idx.get(path)
             if old and old["type"] == "dir": raise FuseOSError(errno.EISDIR)
             if old: self.drop(old)
-            sp = str(SPOOL / uuid.uuid4().hex); open(sp, "wb").close()
+            sp = str(SPOOL / uuid.uuid4().hex)
+            for t in range(5):                                          # antivírus/indexador podem travar por instantes
+                try: open(sp, "wb").close(); break
+                except OSError as e:
+                    log(f"erro criando cópia local ({e!r}); tentativa {t + 1}/5")
+                    if t == 4: raise FuseOSError(errno.ENOSPC if e.errno == errno.ENOSPC else errno.EIO)
+                    time.sleep(1 + t)
             n = self.idx[path] = {"type": "file", "size": 0, "mtime": time.time(), "parts": [],
                                   "spool": sp, "w": 1, "rev": 0}
         return self.newfh(n, True)
@@ -281,14 +456,27 @@ class Drive(Operations):
 
     def write(self, path, data, offset, fh):
         n = self.node(path)
-        self.stage(n)
-        f = self.spfile(n["spool"])
-        with self.io:
-            f.seek(offset); f.write(data); n["size"] = max(n["size"], offset + len(data))
+        for t in range(6):                                              # erro de gravação: espera e tenta de novo
+            try:
+                self.room(len(data) + (0 if n.get("spool") else n["size"]))
+                self.stage(n)
+                f = self.spfile(n["spool"])
+                with self.io:
+                    f.seek(offset); f.write(data); n["size"] = max(n["size"], offset + len(data))
+                break
+            except FuseOSError: raise
+            except OSError as e:
+                log(f"erro gravando no spool ({e!r}); tentativa {t + 1}/6")
+                if n.get("spool"): self.reopen(n["spool"])
+                if t == 5: raise FuseOSError(errno.ENOSPC if e.errno == errno.ENOSPC else errno.EIO)
+                time.sleep(min(2 ** t, 10))
         self.touch(n); return len(data)
 
     def truncate(self, path, length, fh=None):
         n = self.node(path)
+        cur = n["size"]
+        need = (0 if n.get("spool") or length == 0 else cur) + max(0, length - cur)
+        if need: self.room(need)                                        # pré-alocar (Steam faz isso) também usa disco
         self.stage(n, hydrate=length > 0)
         f = self.spfile(n["spool"])
         with self.io: f.truncate(length)
@@ -302,34 +490,64 @@ class Drive(Operations):
                 if h.node["w"] == 0 and h.node.get("spool"): self.uq.put(h.node)
         self.save(); return 0
 
+    # ---------- envio ----------
+    def push(self, n):
+        """Sobe um arquivo. Devolve 'ok' (terminou ou nada a fazer), 'open' (ainda aberto) ou 'again' (mudou no meio)."""
+        sp, path = n.get("spool"), self.path_of(n)
+        if not sp: return "ok"                                          # já enviado ou descartado
+        if not path: self.drop(n); return "ok"                          # apagado enquanto esperava
+        if n.get("w", 0) > 0: return "open"                             # ainda aberto; release() põe de volta na fila
+        rev, size = n.get("rev", 0), n["size"]
+        with self.io:                                                   # grava no disco o que ainda está no buffer
+            f = self.spfile(sp); f.flush()
+            if os.path.getsize(sp) < size: f.truncate(size)             # cópia curta: completa com zeros (como um "buraco")
+        done = n.get("done") or {}
+        prev = done.get("parts", []) if (done.get("rev"), done.get("size")) == (rev, size) else []
+        def keep(parts): n["done"] = {"rev": rev, "size": size, "parts": parts}; self.save()
+        parts = self.tg.upload(path, sp, size, self.chat, prev, keep) if size else []
+        stale = [p for p in done.get("parts", []) if p not in parts]    # partes de tentativas velhas que não serviram
+        with self.lock:
+            if n.get("gone") or n.get("rev", 0) != rev or n.get("w", 0) > 0:   # apagado/mudou durante o envio: refaz depois
+                n.pop("done", None); self.later.append(("erase", parts + stale))
+                return "ok" if n.get("gone") else "again"
+            old = n.get("parts", [])
+            n["parts"] = parts
+            for k in ("spool", "fails", "done"): n.pop(k, None)
+            n["dirty"] = False
+            self.later.append(("rm", sp, 0))
+            if old or stale: self.later.append(("erase", old + stale))
+        self.err = None
+        self.save()
+        log("enviado:", path, f"({size} bytes, {len(parts)} parte(s))")
+        return "ok"
+
+    def fail(self, n, e):
+        """Registra a falha e devolve quantos segundos esperar antes de tentar de novo."""
+        try:
+            self.err = f"{type(e).__name__}: {e}"[:300]
+            n["fails"] = n.get("fails", 0) + 1
+            wait = min(120, 5 * n["fails"])
+            secs = getattr(e, "seconds", None)                          # FloodWait: o Telegram mandou esperar
+            if isinstance(secs, int): wait = max(wait, secs + 1)
+            log(f"falha no envio ({self.err}); tentativa {n['fails']}, nova tentativa em {wait}s")
+            self.tg.reconnect()
+            return wait
+        except Exception: return 10
+
     def uploader(self):
         while True:
             n = self.uq.get()
-            try:
-                sp, path = n.get("spool"), self.path_of(n)
-                if not sp: continue                              # já enviado ou descartado
-                if not path: self.drop(n); continue              # apagado enquanto esperava
-                if n.get("w", 0) > 0: continue                   # ainda aberto; release() põe de volta na fila
-                with self.io:                                    # grava no disco o que ainda está no buffer
-                    f = self.sp.get(sp)
-                    if f: f.flush()
-                rev, size = n.get("rev", 0), n["size"]
-                parts = self.tg.upload(path, sp, size, self.chat) if size else []
-                with self.lock:
-                    if n.get("rev", 0) != rev or n.get("w", 0) > 0:     # mudou durante o envio: refaz depois
-                        if parts: self.tg.delete(parts)
-                        self.uq.put(n); continue
-                    old, n["parts"] = n.get("parts", []), parts
-                    n.pop("spool", None); n.pop("fails", None); n["dirty"] = False
-                self.err = None
-                self.rm_spool(sp); self.drop(n, old); self.save()
-                log("enviado:", path, f"({size} bytes, {len(parts)} parte(s))")
-            except Exception as e:
-                self.err = f"{type(e).__name__}: {e}"[:300]
-                n["fails"] = n.get("fails", 0) + 1
-                wait = min(60, 5 * n["fails"])
-                log(f"falha no envio ({self.err}); nova tentativa em {wait}s")
-                t = threading.Timer(wait, self.uq.put, (n,)); t.daemon = True; t.start()   # não trava a fila dos outros
+            with self.lock:
+                if id(n) in self.inflight: continue                     # outra thread já está cuidando deste arquivo
+                self.inflight.add(id(n))
+            res, retry = "ok", None
+            try: res = self.push(n)
+            except Exception as e: retry = self.fail(n, e)              # nunca deixa a thread de envio morrer
+            finally:
+                with self.lock: self.inflight.discard(id(n))
+            if retry is not None:
+                t = threading.Timer(retry, self.uq.put, (n,)); t.daemon = True; t.start()   # não trava a fila dos outros
+            elif res != "ok" and n.get("spool") and n.get("w", 0) == 0: self.uq.put(n)
 
     # ---------- estrutura de pastas ----------
     def getattr(self, path, fh=None):
@@ -450,9 +668,11 @@ def _mount(letter, label):
         while True:
             stopping = stopping or STOP.exists()
             busy = drive.busy()
-            _write_state(pid=os.getpid(), busy=busy, error=drive.err, stopping=stopping, t=time.time())
+            note = "Disco quase cheio: esperando os envios liberarem espaço…" if drive.waiting else None
+            _write_state(pid=os.getpid(), busy=busy, error=drive.err, note=note, stopping=stopping, t=time.time())
             if stopping and busy == 0:
-                drive.save(); os._exit(0)
+                drive.save_now()                                  # grava o índice e solta o que estava agendado
+                if drive.busy() == 0: os._exit(0)
             time.sleep(1)
     threading.Thread(target=control, daemon=True).start()
 
@@ -462,4 +682,4 @@ def _mount(letter, label):
     except RuntimeError:
         log("montagem com nome falhou; tentando sem o nome do volume")
         FUSE(drive, f"{letter}:", **base)
-    drive.save()                                              # unidade ejetada por fora: o que faltar sobe na próxima vez
+    drive.save_now()                                          # unidade ejetada por fora: o que faltar sobe na próxima vez

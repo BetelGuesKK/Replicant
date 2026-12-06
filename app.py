@@ -430,7 +430,7 @@ class App(tk.Tk):
             self.info.config(text="Conectando ao Telegram. Leva alguns segundos."); self.mb.set("CANCELAR", True)
         else:
             self.st.config(text=f"■ MONTADO EM {self.letter}:", fg=B.DARK)
-            self.info.config(text=f"Enviando {busy} arquivo(s) para o Telegram…" if busy else "Tudo sincronizado.")
+            self.info.config(text=st.get("note") or (f"Enviando {busy} arquivo(s) para o Telegram…" if busy else "Tudo sincronizado."))
             self.mb.set("DESMONTAR", True)
             self.ob.config(text=f"ABRIR {self.letter}:"); self.ob.pack(fill="x", pady=(8, 0), after=self.mb)
         if self.proc and err and busy: self.err.config(text=f"Falha no envio, tentando de novo: {err}")
