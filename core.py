@@ -42,6 +42,20 @@ UPLOADERS = 3                  # arquivos enviados ao mesmo tempo (mude com "env
 STALL = 300                    # segundos sem NENHUM byte andando = conexão travada: cancela e tenta de novo
 WAIT_MAX = 1800                # a escrita só falha por falta de espaço se nada subir por 30 min seguidos
 BLOCK_TRIES = 5                # tentativas para baixar cada bloco de 1 MiB
+MAX_OPEN = 200                 # no máximo este tanto de cópias locais (spool) abertas ao mesmo tempo; as mais antigas são
+                               # fechadas e reabertas quando precisar (evita "Too many open files" com milhares de arquivos)
+
+
+def raise_fd_limit(n=8192):
+    """Sobe o limite de arquivos abertos do runtime C do Windows (o padrão é baixo e dá Errno 24)."""
+    if os.name != "nt": return
+    import ctypes
+    for dll in ("ucrtbase", "msvcrt"):                         # o Python moderno usa o ucrtbase
+        try: ctypes.cdll.LoadLibrary(dll)._setmaxstdio(n)
+        except Exception: pass
+
+
+raise_fd_limit()
 
 
 def log(*a):
@@ -310,9 +324,19 @@ class Drive(Operations):
             self.nfh += 1; self.fhs[self.nfh] = Handle(node, writer); return self.nfh
 
     def spfile(self, sp):
+        """Handle da cópia local. Guarda no máximo MAX_OPEN abertos: os mais antigos são fechados (o conteúdo vai
+        para o disco) e reabertos sob demanda. Quem usa o handle deve segurar self.io durante o uso."""
         with self.io:
-            if sp not in self.sp: self.sp[sp] = open(sp, "r+b")
-            return self.sp[sp]
+            f = self.sp.get(sp)
+            if f is not None and not f.closed:
+                self.sp[sp] = self.sp.pop(sp)                  # vira o mais recente
+                return f
+            self.sp.pop(sp, None)
+            while len(self.sp) >= MAX_OPEN:
+                try: self.sp.pop(next(iter(self.sp))).close()
+                except Exception: pass
+            f = self.sp[sp] = open(sp, "r+b")
+            return f
 
     def reopen(self, sp):
         """Fecha o handle guardado do spool para reabrir limpo na próxima vez (depois de um erro de disco)."""
@@ -390,8 +414,8 @@ class Drive(Operations):
     def read(self, path, size, offset, fh):
         n = self.node(path)
         if n.get("spool"):
-            f = self.spfile(n["spool"])
-            with self.io: f.seek(offset); return f.read(size)
+            with self.io:
+                f = self.spfile(n["spool"]); f.seek(offset); return f.read(size)
         return self.read_remote(n, offset, size)
 
     # ---------- escrita ----------
@@ -460,8 +484,8 @@ class Drive(Operations):
             try:
                 self.room(len(data) + (0 if n.get("spool") else n["size"]))
                 self.stage(n)
-                f = self.spfile(n["spool"])
                 with self.io:
+                    f = self.spfile(n["spool"])
                     f.seek(offset); f.write(data); n["size"] = max(n["size"], offset + len(data))
                 break
             except FuseOSError: raise
@@ -478,8 +502,8 @@ class Drive(Operations):
         need = (0 if n.get("spool") or length == 0 else cur) + max(0, length - cur)
         if need: self.room(need)                                        # pré-alocar (Steam faz isso) também usa disco
         self.stage(n, hydrate=length > 0)
-        f = self.spfile(n["spool"])
-        with self.io: f.truncate(length)
+        with self.io:
+            f = self.spfile(n["spool"]); f.truncate(length)
         n["size"] = length; self.touch(n)
 
     def release(self, path, fh):
