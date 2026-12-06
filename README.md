@@ -19,7 +19,8 @@ Interface minimalista inspirada no YoRHa OS de *NieR: Automata*. Roda na bandeja
 - Login por QR Code ou por código/SMS, com suporte à verificação em duas etapas
 - Versão portátil: sem instalador e sem precisar de Python
 - Envio robusto: cada parte é conferida no Telegram (tamanho exato); se falhar ou vier incompleta, tenta de novo sem reenviar o que já subiu; conexão travada é cancelada e refeita; erros temporários de gravação no disco são repetidos
-- Vários arquivos sobem ao mesmo tempo (3 por padrão; mude com `"envios_paralelos"` no `config.json`, de 1 a 6)
+- Vários arquivos sobem ao mesmo tempo (3 por padrão)
+- Proteção contra o bloqueio do Telegram (FloodWait): limite de mensagens por minuto para todos os envios juntos (20 por padrão), pausa geral quando o Telegram manda esperar (mais uma folga de 30 s) e redução automática do ritmo depois de um aviso. Tudo configurável na tela **AJUSTES** (ou no `config.json`: `envios_paralelos` 1 a 6, `limite_por_minuto` 1 a 120, `folga_flood` 0 a 600)
 
 ## Como usar
 

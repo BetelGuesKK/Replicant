@@ -4,9 +4,9 @@ Este módulo não tem janela. A interface (app.py) inicia a montagem em um proce
 por dois arquivos na pasta de dados: `estado.json` (o processo escreve) e `parar.flag` (a interface cria).
 Apagar um arquivo na unidade apaga a mensagem no Telegram de vez (não há lixeira).
 """
-import asyncio, errno, json, os, queue, shutil, stat, sys, threading, time, uuid
+import asyncio, errno, json, os, queue, random, shutil, stat, sys, threading, time, uuid
 import concurrent.futures as cf
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -42,6 +42,17 @@ UPLOADERS = 3                  # arquivos enviados ao mesmo tempo (mude com "env
 STALL = 300                    # segundos sem NENHUM byte andando = conexão travada: cancela e tenta de novo
 WAIT_MAX = 1800                # a escrita só falha por falta de espaço se nada subir por 30 min seguidos
 BLOCK_TRIES = 5                # tentativas para baixar cada bloco de 1 MiB
+RATE = 20                      # mensagens enviadas por minuto, somando todos os envios (mude com "limite_por_minuto")
+FLOOD_EXTRA = 30               # segundos a mais de folga depois que o Telegram manda esperar (mude com "folga_flood")
+# padrão, mínimo e máximo de cada ajuste numérico do config.json (a tela AJUSTES usa esta mesma tabela)
+LIMITS = {"envios_paralelos": (UPLOADERS, 1, 6), "limite_por_minuto": (RATE, 1, 120), "folga_flood": (FLOOD_EXTRA, 0, 600)}
+
+
+def cfg_int(cfg, key):
+    """Lê um ajuste numérico do config, dentro dos limites; valor ausente ou inválido vira o padrão."""
+    d, lo, hi = LIMITS[key]
+    try: return max(lo, min(hi, int(cfg.get(key, d))))
+    except (TypeError, ValueError): return d
 MAX_OPEN = 200                 # no máximo este tanto de cópias locais (spool) abertas ao mesmo tempo; as mais antigas são
                                # fechadas e reabertas quando precisar (evita "Too many open files" com milhares de arquivos)
 
@@ -102,6 +113,8 @@ class TG:
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
         self.rl = threading.Lock()
         self.alive = time.time()       # última vez que algum byte andou (serve para saber se o envio está travado)
+        self.fl, self.sent, self.pause_until = threading.Lock(), deque(), 0.0   # limitador de envios (vale p/ todos juntos)
+        self.rate, self.extra = cfg_int(cfg, "limite_por_minuto"), cfg_int(cfg, "folga_flood")
         self.client, self.msgs, self.ml = self.run(self._open(cfg)), OrderedDict(), threading.Lock()
 
     def run(self, coro, timeout=None):
@@ -171,8 +184,33 @@ class TG:
             return bool(m and m.media and m.file and m.file.size == size)
         except Exception: return False
 
+    def wait_turn(self):
+        """Espera a vez de enviar uma mensagem: respeita a pausa pedida pelo Telegram e o limite por minuto.
+        Vale para todos os envios juntos, então muitos arquivos pequenos não estouram o limite da conta."""
+        while True:
+            with self.fl:
+                now = time.time()
+                if now >= self.pause_until:
+                    while self.sent and now - self.sent[0] >= 60: self.sent.popleft()
+                    if len(self.sent) < self.rate:
+                        self.sent.append(now); return
+                    wait = self.sent[0] + 60 - now
+                else: wait = self.pause_until - now
+            time.sleep(min(max(wait, 0.2), 5))
+
+    def flood(self, secs):
+        """O Telegram mandou esperar `secs` segundos: para TODOS os envios até lá (+ folga) e, se for um aviso novo,
+        diminui o ritmo em 25% (até o mínimo de 5 por minuto) para não repetir."""
+        with self.fl:
+            now = time.time()
+            if now >= self.pause_until:
+                self.rate = max(min(self.rate, 5), int(self.rate * 0.75))
+                log(f"O Telegram pediu pausa de {secs}s: todos os envios param até lá; ritmo reduzido para {self.rate}/min")
+            self.pause_until = max(self.pause_until, now + secs + self.extra)
+
     def _send(self, chat, sl, caption):
         """Envia uma parte. Se nenhum byte andar por STALL segundos, cancela (conexão travada) e dá erro."""
+        self.wait_turn()
         st = {"t": time.time()}
         def cb(sent, total): st["t"] = self.alive = time.time()
         fut = asyncio.run_coroutine_threadsafe(
@@ -244,7 +282,7 @@ class Drive(Operations):
             log("arquivo perdido (a cópia local sumiu antes de subir):", p)     # senão ele "existiria" vazio
             self.forget((self.idx.pop(p).get("done") or {}).get("parts"))
         if self.idx_ok: self.clean_spool()
-        for _ in range(max(1, min(6, int(cfg.get("envios_paralelos", UPLOADERS))))):
+        for _ in range(cfg_int(cfg, "envios_paralelos")):
             threading.Thread(target=self.uploader, daemon=True).start()
         threading.Thread(target=self.saver, daemon=True).start()
 
@@ -378,6 +416,9 @@ class Drive(Operations):
                 try: return self.tg.delete(parts)
                 except Exception as e:
                     log("falha ao apagar no Telegram:", repr(e))
+                    secs = getattr(e, "seconds", None)
+                    if isinstance(secs, int) and secs > 0:                  # FloodWait: espera o que o Telegram mandou
+                        self.tg.flood(secs); time.sleep(min(secs + self.tg.extra, 3600)); continue
                     self.tg.reconnect(); time.sleep(5)
         finally:
             with self.lock: self.erasing -= 1
@@ -549,10 +590,12 @@ class Drive(Operations):
         """Registra a falha e devolve quantos segundos esperar antes de tentar de novo."""
         try:
             self.err = f"{type(e).__name__}: {e}"[:300]
+            secs = getattr(e, "seconds", None)
+            if isinstance(secs, int) and secs > 0:                      # FloodWait: o Telegram mandou esperar
+                self.tg.flood(secs)                                     # todos os envios param; este espera o fim + folga
+                return max(1.0, self.tg.pause_until - time.time()) + random.uniform(0, 20)   # (sem contar como falha)
             n["fails"] = n.get("fails", 0) + 1
             wait = min(120, 5 * n["fails"])
-            secs = getattr(e, "seconds", None)                          # FloodWait: o Telegram mandou esperar
-            if isinstance(secs, int): wait = max(wait, secs + 1)
             log(f"falha no envio ({self.err}); tentativa {n['fails']}, nova tentativa em {wait}s")
             self.tg.reconnect()
             return wait
@@ -693,6 +736,8 @@ def _mount(letter, label):
             stopping = stopping or STOP.exists()
             busy = drive.busy()
             note = "Disco quase cheio: esperando os envios liberarem espaço…" if drive.waiting else None
+            left = drive.tg.pause_until - time.time()
+            if left > 0: note = f"O Telegram pediu uma pausa nos envios. Retomando em {int(left // 60) + 1} min."
             _write_state(pid=os.getpid(), busy=busy, error=drive.err, note=note, stopping=stopping, t=time.time())
             if stopping and busy == 0:
                 drive.save_now()                                  # grava o índice e solta o que estava agendado

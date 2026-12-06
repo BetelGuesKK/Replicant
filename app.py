@@ -14,7 +14,7 @@ from tkinter import ttk
 import branding as B
 import core
 
-APP_NAME, VERSION = "Replicant", "1.0"
+APP_NAME, VERSION = "Replicant", "1.1"
 API_URL = "https://my.telegram.org/apps"
 WINFSP_URL = "https://winfsp.dev/rel/"
 PORT = 47835                                   # trava de instância única (127.0.0.1)
@@ -130,7 +130,8 @@ class App(tk.Tk):
 
         self.header()
         self.body = tk.Frame(self, bg=B.TAN, padx=28); self.body.pack(fill="both", expand=True)
-        self.views = {"setup": self.build_setup(), "qr": self.build_qr(), "main": self.build_main()}
+        self.views = {"setup": self.build_setup(), "qr": self.build_qr(), "main": self.build_main(),
+                      "cfg": self.build_cfg()}
         self.show_view("main" if core.logged_in() and c.get("api_id") else "setup")
 
         self.protocol("WM_DELETE_WINDOW", self.hide)
@@ -175,6 +176,10 @@ class App(tk.Tk):
                  font=font(8, mono=True), anchor="w").pack(fill="x")
 
     def show_view(self, name):
+        if name == "cfg":
+            c = core.load_cfg()
+            for key in self.cv_: self.cv_[key].set(str(core.cfg_int(c, key)))
+            self.cfg_msg.config(text="")
         for k, f in self.views.items(): f.pack_forget()
         self.views[name].pack(fill="both", expand=True, pady=(16, 22)); self.view = name
         self.refresh(); self.update_idletasks()
@@ -261,9 +266,60 @@ class App(tk.Tk):
                            highlightthickness=0, font=font(9), anchor="w", cursor="hand2").pack(fill="x", pady=(6, 0))
         r = tk.Frame(f, bg=B.TAN); r.pack(fill="x", pady=(18, 0))
         Btn(r, "CONTA / API", lambda: self.show_view("setup"), small=True).pack(side="left")
-        Btn(r, "REGISTRO", self.open_log, small=True).pack(side="left", padx=6)
+        Btn(r, "AJUSTES", lambda: self.show_view("cfg"), small=True).pack(side="left", padx=6)
+        Btn(r, "REGISTRO", self.open_log, small=True).pack(side="left")
         Btn(r, "SAIR", self.quit_app, small=True).pack(side="right")
         return f
+
+    # ---------- view: ajustes de envio ----------
+    CFG_FIELDS = [
+        ("envios_paralelos", "ARQUIVOS POR VEZ",
+         "Quantos arquivos sobem ao mesmo tempo. Menos = mais calmo; mais = mais rápido para arquivos grandes."),
+        ("limite_por_minuto", "MENSAGENS POR MINUTO",
+         "Teto de envios por minuto, somando todos os arquivos (cada arquivo, ou parte de 1,9 GB, é uma mensagem). "
+         "É isto que evita o bloqueio do Telegram ao copiar milhares de arquivos pequenos."),
+        ("folga_flood", "FOLGA APÓS PAUSA (segundos)",
+         "Quando o Telegram manda esperar, TODOS os envios param até o fim da espera, mais esta folga de segurança."),
+    ]
+
+    def build_cfg(self):
+        f = tk.Frame(self.body, bg=B.TAN)
+        tag(f, "AJUSTES DE ENVIO").pack(fill="x")
+        label(f, "Valem na próxima vez que você montar a unidade. Se o Telegram já bloqueou a conta, o app reduz o "
+                 "ritmo sozinho e espera o tempo pedido.", B.DARK_SOFT, 9).pack(fill="x", pady=(10, 4))
+        self.cv_ = {}
+        c = core.load_cfg()
+        for key, title, hint in self.CFG_FIELDS:
+            d, lo, hi = core.LIMITS[key]
+            self.cv_[key] = tk.StringVar(value=str(core.cfg_int(c, key)))
+            row = tk.Frame(f, bg=B.TAN); row.pack(fill="x", pady=(10, 0))
+            label(row, title, B.DARK, 9, True, True).pack(side="left")
+            label(row, f"({lo} a {hi}, padrão {d})", B.DARK_SOFT, 8, mono=True).pack(side="right")
+            field(f, self.cv_[key]).pack(fill="x", pady=(3, 0))
+            label(f, hint, B.DARK_SOFT, 8).pack(fill="x", pady=(3, 0))
+        self.cfg_msg = label(f, "", B.DARK_SOFT, 9); self.cfg_msg.pack(fill="x", pady=(12, 0))
+        r = tk.Frame(f, bg=B.TAN); r.pack(fill="x", pady=(6, 0))
+        Btn(r, "SALVAR", self.save_cfg_view, primary=True, small=True).pack(side="left")
+        Btn(r, "PADRÃO", self.reset_cfg_view, small=True).pack(side="left", padx=6)
+        Btn(r, "VOLTAR", lambda: self.show_view("main"), small=True).pack(side="right")
+        return f
+
+    def save_cfg_view(self):
+        c, notes = core.load_cfg(), []
+        for key, title, _ in self.CFG_FIELDS:
+            d, lo, hi = core.LIMITS[key]
+            try: raw = int(self.cv_[key].get().strip())
+            except ValueError: raw = d; notes.append(f"{title.split(' (')[0].lower()}: valor inválido, voltou ao padrão")
+            v = max(lo, min(hi, raw))
+            if v != raw and not notes: notes.append(f"{title.split(' (')[0].lower()}: ajustado para {v} (limite {lo} a {hi})")
+            c[key] = v; self.cv_[key].set(str(v))
+        core.save_cfg(c)
+        msg = "Salvo. " + ("Desmonte e monte de novo para valer." if self.proc else "Vale a partir da próxima montagem.")
+        self.cfg_msg.config(text=(" ".join(notes) + " " if notes else "") + msg, fg=B.DARK)
+
+    def reset_cfg_view(self):
+        for key, _, _ in self.CFG_FIELDS: self.cv_[key].set(str(core.LIMITS[key][0]))
+        self.cfg_msg.config(text="Valores padrão na tela. Clique em SALVAR para aplicar.", fg=B.DARK_SOFT)
 
     # ---------- configuração ----------
     def save_prefs(self):
